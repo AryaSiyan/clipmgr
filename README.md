@@ -7,4 +7,8 @@ Alternatively install the Debian package. Start at login also works in the packa
 
 Open **Clipboard Manager** once, then press **Super+V** (Windows key + V) to see your history. Enable **Start at login** if you want it available every session. Designed for X11.
 
+<img width="361" height="315" alt="image" src="https://github.com/user-attachments/assets/61380b7c-329c-4c14-9e8e-b76f73d52aef" />
+
+
+
 Credits : ChatGPT Plus
