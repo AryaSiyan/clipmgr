@@ -3,4 +3,8 @@ Text and image history for Linux Mint XFCE on X11. Use Super+V (Windows Key+V) o
 
 Alternatively install the Debian package. Start at login also works in the package install. Pin any session history you want to retain before restarting an older daemon. The new menu launcher can open the existing daemon. Run `/usr/bin/python3 clipmgr.py --check` to check dependencies and features.
 
+**[Download Clipboard Manager 1.0 for Linux Mint (.deb)](https://github.com/AryaSiyan/clipmgr/releases/download/v1.0/clipmgr_1.0_all.deb)**
+
+Open **Clipboard Manager** once, then press **Super+V** (Windows key + V) to see your history. Enable **Start at login** if you want it available every session. Designed for X11.
+
 Credits : ChatGPT Plus
