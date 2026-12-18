@@ -32,7 +32,7 @@ Other commands
 """
 
 import base64
-import argparse
+import tempfile
 import errno
 import hashlib
 import json
@@ -190,8 +190,7 @@ def _ensure_private_dir(path):
 
 def _atomic_write(path, data):
     """Write bytes to path atomically, file mode 0600."""
-    tmp = "%s.%d.tmp" % (path, os.getpid())
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".clipmgr-")
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
@@ -207,6 +206,7 @@ def _atomic_write(path, data):
 def send_command(cmd):
     """Send a one-word command to the running daemon. True if it was delivered."""
     s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    s.settimeout(0.2)
     try:
         s.sendto(cmd.encode("ascii"), _sock_path())
         return True
@@ -226,9 +226,20 @@ def acquire_socket():
         if e.errno != errno.EADDRINUSE:
             s.close()
             raise
-        if send_command("ping"):          # somebody answers -> really running
-            s.close()
-            return None
+        # A busy daemon can have a full receive queue. Only a refused
+        # connection is proof that its old socket can be reclaimed.
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as probe:
+            probe.setblocking(False)
+            try:
+                probe.sendto(b"ping", path)
+            except (ConnectionRefusedError, FileNotFoundError):
+                pass
+            except OSError:
+                s.close()
+                return None
+            else:
+                s.close()
+                return None
         try:                              # stale file from a crashed daemon
             os.unlink(path)
         except OSError:
@@ -280,10 +291,11 @@ def _remove_autostart():
 
 
 def _parse_args(argv=None):
+    import argparse
     p = argparse.ArgumentParser(
         prog="clipmgr",
         description="Windows-10-style clipboard history (Super+V) for XFCE/X11.")
-    p.add_argument("--version",action="version",version="Clipboard Manager 1.0")
+    p.add_argument("--version",action="version",version="Clipboard Manager 1.1 RC 1")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--install",action="store_true",help="install the app, icon and menu launcher for your account")
     g.add_argument("--show",action="store_true",help="open the popup and start the daemon if needed")
@@ -363,6 +375,8 @@ if __name__ == "__main__":
 # =============================================================================
 # GTK imports (after the fast CLI path)
 # =============================================================================
+# This GTK 3 popup only uses 2D widgets. Respect an explicit desktop override.
+os.environ.setdefault("GDK_GL", "disable")
 try:
     import gi
     gi.require_version("Gtk", "3.0")
@@ -404,6 +418,28 @@ def make_preview(text):
 # =============================================================================
 # History model
 # =============================================================================
+def text_content(item):
+    """Keep the on-disk JSON and pasted text compatible with 1.0."""
+    if "packed" in item:
+        import zlib
+        return zlib.decompress(item["packed"]).decode("utf-8")
+    return item["text"]
+
+
+def text_item(iid, text, encoded=None):
+    item = {"id": iid, "kind": "text", "text": text}
+    if len(text) >= 65536:
+        import zlib
+        if encoded is None:
+            encoded = text.encode("utf-8")
+        packed = zlib.compress(encoded, 1)
+        if len(packed) * 4 < len(encoded) * 3:
+            item["packed"] = packed
+            item["preview"] = make_preview(text)
+            del item["text"]
+    return item
+
+
 class Store:
     """Newest-first history. Text lives in RAM, images live on disk."""
 
@@ -416,8 +452,10 @@ class Store:
         self.items = []
         self._dirty = False
         self._save_src = 0
+        self.warning = ""
         self._load()
-        self._gc_images()
+        if not self.warning:
+            self._gc_images()
 
     # ---- paths ----
     def image_path(self, iid):
@@ -443,14 +481,18 @@ class Store:
         try:
             with open(self.json_path, "r", encoding="utf-8") as f:
                 raw = json.load(f)
-        except (OSError, ValueError):
-            raw = []
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, RecursionError):
+            raw = None
         if not isinstance(raw, list):
-            raw = []
+            self.warning = "Saved history could not be read. New pins are session-only."
+            return
+        seen = set()
         for e in raw:
             try:
                 iid = str(e["id"])
-                if not _ID_RE.match(iid):
+                if not _ID_RE.fullmatch(iid) or iid in seen:
                     continue
                 pinned = bool(e.get("pinned", False))
                 if not (pinned or PERSIST_UNPINNED):
@@ -459,7 +501,7 @@ class Store:
                     text = e["text"]
                     if not isinstance(text, str) or not text:
                         continue
-                    item = {"id": iid, "kind": "text", "text": text}
+                    item = text_item(iid, text)
                 elif e["kind"] == "image":
                     if not os.path.isfile(self.image_path(iid)):
                         continue
@@ -470,7 +512,8 @@ class Store:
                 item["ts"] = float(e.get("ts", 0.0))
                 item["pinned"] = pinned
                 self.items.append(item)
-            except (KeyError, TypeError, ValueError, AttributeError):
+                seen.add(iid)
+            except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
                 continue
         self.items.sort(key=lambda i: i["ts"], reverse=True)
 
@@ -482,7 +525,7 @@ class Store:
             e = {"id": it["id"], "kind": it["kind"], "ts": it["ts"],
                  "pinned": it["pinned"]}
             if it["kind"] == "text":
-                e["text"] = it["text"]
+                e["text"] = text_content(it)
             else:
                 e["w"] = it.get("w", 0)
                 e["h"] = it.get("h", 0)
@@ -500,7 +543,7 @@ class Store:
         return False
 
     def flush_now(self):
-        if not self._dirty:
+        if not self._dirty or self.warning:
             return
         try:
             _atomic_write(self.json_path, self._snapshot().encode("utf-8"))
@@ -525,7 +568,8 @@ class Store:
         except OSError:
             return
         for name in names:
-            if name.split(".", 1)[0] not in keep:
+            match = re.fullmatch(r"([0-9a-f]{8,64})(?:\.t)?\.png", name)
+            if match and match[1] not in keep:
                 try:
                     os.remove(os.path.join(self.img_dir, name))
                 except OSError:
@@ -546,7 +590,7 @@ class Store:
                 if i:
                     self.items.insert(0, self.items.pop(i))
                 it["ts"] = time.time()
-                if it["pinned"] or PERSIST_UNPINNED:
+                if i and (it["pinned"] or PERSIST_UNPINNED):
                     self._changed()
                 return True
         return False
@@ -568,9 +612,10 @@ class Store:
                 self._rm_files(victim["id"])
 
     def add_text(self, text):
-        iid = hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()[:24]
+        encoded = text.encode("utf-8", "replace")
+        iid = hashlib.sha1(encoded).hexdigest()[:24]
         if not self._touch(iid):
-            self._insert({"id": iid, "kind": "text", "text": text})
+            self._insert(text_item(iid, text, encoded))
 
     def add_png(self, data):
         iid = hashlib.sha1(data).hexdigest()[:24]
@@ -627,6 +672,11 @@ class Store:
         if it is None:
             return
         it["pinned"] = not it["pinned"]
+        if not it["pinned"]:
+            # An old pin should not be its own eviction victim in a full list.
+            self.items.remove(it)
+            it["ts"] = time.time()
+            self.items.insert(0, it)
         self._trim()
         self._changed()
 
@@ -818,8 +868,11 @@ class Locator:
 CSS = b"""
 #clipwin { border: 1px solid rgba(128,128,128,0.65); }
 .clip-btn { padding: 0 6px; min-height: 22px; min-width: 22px; }
-row.clip-pinned { background-color: rgba(128,128,128,0.16); }
-.clip-hint { font-size: 80%; opacity: 0.65; }
+row.clip-pinned:not(:selected) { background-color: rgba(128,128,128,0.12); }
+#clipwin row:not(:selected):hover { background-color: alpha(@theme_selected_bg_color,0.15); }
+#clipwin row { border-bottom: 1px solid rgba(128,128,128,0.16); }
+#clipwin row:selected { background-color: @theme_selected_bg_color; color: @theme_selected_fg_color; }
+.clip-hint { font-size: 80%; opacity: 0.82; }
 .clip-title { font-weight: bold; }
 """
 
@@ -879,12 +932,16 @@ class Popup:
         self.login_button.set_tooltip_text("Watch the clipboard in the background when you sign in")
         self.login_changed=self.login_button.connect("toggled",self._login_toggled)
         header.pack_start(self.login_button,False,False,0)
-        clear = Gtk.Button(label="Clear all")
+        clear = Gtk.Button(label="Clear")
+        clear.set_tooltip_text("Clear unpinned items and keep your pins")
         clear.set_relief(Gtk.ReliefStyle.NONE)
         clear.set_can_focus(False)
         clear.connect("clicked", self._on_clear)
         header.pack_end(clear, False, False, 0)
         outer.pack_start(header, False, False, 0)
+        if self.d.store.warning:
+            warning = Gtk.Label(label=self.d.store.warning, wrap=True, max_width_chars=38)
+            outer.pack_start(warning, False, False, 4)
 
         sw = Gtk.ScrolledWindow()
         sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
@@ -916,7 +973,7 @@ class Popup:
         box.set_margin_bottom(4)
 
         if item["kind"] == "text":
-            content = Gtk.Label(label=make_preview(item["text"]))
+            content = Gtk.Label(label=item.get("preview") or make_preview(item["text"]))
             content.set_xalign(0)
             content.set_hexpand(True)
             content.set_line_wrap(True)
@@ -936,12 +993,16 @@ class Popup:
             b.set_focus_on_click(False)
             b.set_valign(Gtk.Align.CENTER)
             b.get_style_context().add_class("clip-btn")
+        pin.set_tooltip_text("Unpin" if item["pinned"] else "Pin across sessions")
+        delete.set_tooltip_text("Remove from history")
         pin.connect("clicked", self._on_pin, item["id"])
         delete.connect("clicked", self._on_delete, item["id"])
         box.pack_end(delete, False, False, 0)
         box.pack_end(pin, False, False, 0)
 
         row.add(box)
+        row.item_id = item["id"]
+        row.pinned = item["pinned"]
         return row
 
     def _image_widget(self, item):
@@ -975,13 +1036,26 @@ class Popup:
             child.destroy()
 
     def _rebuild(self, select=0):
-        self._clear_rows()
         items = self.d.store.ordered()
         self._ids = [it["id"] for it in items]
-        if items:
-            for it in items:
-                self.lb.add(self._make_row(it))
-        else:
+        # Keep unchanged rows in place on pin/delete. A hidden popup still
+        # releases its rows and thumbnails as soon as GTK goes idle.
+        current = {it["id"]: it["pinned"] for it in items}
+        rows = {}
+        for row in self.lb.get_children():
+            iid = getattr(row, "item_id", None)
+            if iid in current and row.pinned == current[iid]:
+                rows[iid] = row
+            else:
+                row.destroy()
+        for index, item in enumerate(items):
+            row = rows.get(item["id"])
+            if row is None:
+                self.lb.insert(self._make_row(item), index)
+            elif row.get_index() != index:
+                self.lb.remove(row)
+                self.lb.insert(row, index)
+        if not items:
             self.lb.add(self._empty_row())
         self.lb.show_all()
         try:
@@ -1191,6 +1265,7 @@ class Daemon:
         self._gen = 0
         self._cap_src = 0
         self._own_xid = None
+        self._paste_src = 0
         self._target = None
         self._xdotool = shutil.which("xdotool")
         self._xprop = shutil.which("xprop")
@@ -1221,6 +1296,7 @@ class Daemon:
         self._cleanup()
 
     def _cleanup(self):
+        self._cancel_paste()
         self.store.shutdown()
         try:
             self._sock.close()
@@ -1307,6 +1383,7 @@ class Daemon:
             self.show_popup(ts)
 
     def show_popup(self, ts=0):
+        self._cancel_paste()
         self._target = self._probe_target()
         anchor = self.locator.anchor(self._target)
         _log("target=%s anchor=%s" % (self._target, anchor))
@@ -1333,7 +1410,7 @@ class Daemon:
             pass
         if t["xid"] is None and self._xdotool:
             t["xid"] = self._xdotool_active()
-        if t["xid"] and self._xprop:
+        if AUTO_PASTE and self._xdotool and t["xid"] and self._xprop:
             try:
                 out = subprocess.run(
                     [self._xprop, "-id", str(t["xid"]), "WM_CLASS"],
@@ -1368,7 +1445,7 @@ class Daemon:
         self._cap_src = 0
         if self._own_xid is not None:
             owner = Gdk.selection_owner_get(Gdk.SELECTION_CLIPBOARD)
-            if owner is not None and owner.get_xid() == self._own_xid:
+            if hasattr(owner, "get_xid") and owner.get_xid() == self._own_xid:
                 return False
         gen = self._gen
         self.clip.request_targets(lambda c, atoms, *a: self._on_targets(atoms, gen))
@@ -1441,7 +1518,7 @@ class Daemon:
         self._gen += 1
         try:
             if item["kind"] == "text":
-                self.clip.set_text(item["text"], -1)
+                self.clip.set_text(text_content(item), -1)
             else:
                 pb = GdkPixbuf.Pixbuf.new_from_file(self.store.image_path(item["id"]))
                 self.clip.set_image(pb)
@@ -1456,10 +1533,18 @@ class Daemon:
         item = self.store.get(iid)
         if item is None:
             return
+        self._cancel_paste()
         ok = self._set_clipboard(item)
         self.popup.hide()
-        if ok and AUTO_PASTE and self._xdotool:
-            GLib.timeout_add(PASTE_DELAY_MS, self._paste_step)
+        target = self._target or {}
+        if ok and AUTO_PASTE and self._xdotool and target.get("xid") and self._own_xid:
+            combo = "ctrl+shift+v" if target.get("terminal") else "ctrl+v"
+            self._paste_src = GLib.timeout_add(PASTE_DELAY_MS, self._paste_step, target["xid"], combo)
+
+    def _cancel_paste(self):
+        if self._paste_src:
+            GLib.source_remove(self._paste_src)
+            self._paste_src = 0
 
     def _active_xid(self):
         try:
@@ -1468,19 +1553,15 @@ class Daemon:
         except Exception:                    # noqa: BLE001
             return None
 
-    def _paste_step(self):
-        tgt = self._target or {}
-        combo = "ctrl+shift+v" if tgt.get("terminal") else "ctrl+v"
-        xid = tgt.get("xid")
-        if xid and self._active_xid() != xid:     # focus did not return by itself
-            try:
-                subprocess.run([self._xdotool, "windowactivate", str(xid)],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                               timeout=2)
-            except Exception as e:           # noqa: BLE001
-                _log("windowactivate failed: %s" % e)
-            GLib.timeout_add(90, self._send_keys, combo)
-        else:
+    def _paste_step(self, target_xid, combo):
+        self._paste_src = 0
+        # The user can change focus or copy again between selection and paste.
+        # Never force-activate a previous window. Manual paste still works.
+        active = self._active_xid() or self._xdotool_active()
+        if active != target_xid:
+            return False
+        owner = Gdk.selection_owner_get(Gdk.SELECTION_CLIPBOARD)
+        if hasattr(owner, "get_xid") and owner.get_xid() == self._own_xid:
             self._send_keys(combo)
         return False
 
